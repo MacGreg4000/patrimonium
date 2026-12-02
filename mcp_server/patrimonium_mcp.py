@@ -1,13 +1,19 @@
 """Serveur MCP Patrimonium — LECTURE SEULE.
 
 Expose le patrimoine (portefeuille, crypto, coffres, actifs, réserves) à un
-client MCP comme Claude. Le serveur ne fait que des GET sur l'API Patrimonium,
-authentifiés par un jeton de portée "read" : il ne peut rien modifier, et le
-coffre à mots de passe n'est atteignable par aucun de ses outils.
+client MCP comme Claude ou Grok Bot. Le serveur ne fait que des GET sur l'API
+Patrimonium, authentifiés par un jeton de portée "read" : il ne peut rien
+modifier, et le coffre à mots de passe n'est atteignable par aucun de ses outils.
+
+Deux modes (variable MCP_TRANSPORT) :
+  - "stdio" (défaut) : lancé en local par le client, jeton dans PATRIMONIUM_TOKEN ;
+  - "http" : service distant. Aucun jeton n'est stocké : celui que présente le
+    client (`Authorization: Bearer ptm_ro_…`) est transmis tel quel à l'API.
 
 Configuration (variables d'environnement) :
     PATRIMONIUM_URL    ex. http://192.168.0.77:8080
-    PATRIMONIUM_TOKEN  jeton créé depuis la page Admin (commence par ptm_ro_)
+    PATRIMONIUM_TOKEN  mode stdio : jeton créé depuis la page Admin (ptm_ro_…)
+    MCP_PORT           mode http : port d'écoute (8090 par défaut)
 
 Lancement : python patrimonium_mcp.py
 """
@@ -16,23 +22,56 @@ import sys
 
 import httpx
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import ToolAnnotations
 
 BASE_URL = os.getenv("PATRIMONIUM_URL", "").rstrip("/")
-TOKEN = os.getenv("PATRIMONIUM_TOKEN", "")
+HTTP_MODE = os.getenv("MCP_TRANSPORT", "stdio").lower() == "http"
+# En mode http, un jeton d'environnement est ignoré : il donnerait accès aux
+# données à un client qui n'en présente aucun.
+TOKEN = "" if HTTP_MODE else os.getenv("PATRIMONIUM_TOKEN", "")
+TOKEN_PREFIX = "ptm_ro_"
 TIMEOUT = 30.0
 
-if not BASE_URL or not TOKEN:
-    print("PATRIMONIUM_URL et PATRIMONIUM_TOKEN doivent être définis.", file=sys.stderr)
+if not BASE_URL or not (HTTP_MODE or TOKEN):
+    print("PATRIMONIUM_URL (et PATRIMONIUM_TOKEN en mode stdio) doivent être définis.",
+          file=sys.stderr)
     sys.exit(1)
 
-mcp = FastMCP("patrimonium")
+mcp = FastMCP(
+    "patrimonium",
+    host="0.0.0.0" if HTTP_MODE else "127.0.0.1",
+    port=int(os.getenv("MCP_PORT", "8090")),
+    stateless_http=True,      # aucune session : survit à un redémarrage
+    json_response=True,
+    # Le nom d'hôte dépend du proxy (Tailscale) ; l'accès est gardé par le jeton.
+    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+)
+
+# Déclare au client que l'outil ne modifie rien (sinon traité comme une écriture)
+LECTURE_SEULE = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
+
+
+def _token() -> str:
+    """Jeton à présenter à l'API : celui du client en http, le nôtre en stdio."""
+    if not HTTP_MODE:
+        return TOKEN
+    request = mcp.get_context().request_context.request
+    return _bearer(request.headers.get("authorization", "")) if request else ""
+
+
+def _bearer(header: str) -> str:
+    """Extrait un jeton Patrimonium d'un en-tête Authorization, "" s'il est absent."""
+    scheme, _, raw = header.partition(" ")
+    raw = raw.strip()
+    return raw if scheme.lower() == "bearer" and raw.startswith(TOKEN_PREFIX) else ""
 
 
 def _get(path: str, **params) -> dict | list:
     """Appelle l'API en lecture. Seul GET est utilisé — le jeton refuse le reste."""
     r = httpx.get(
         f"{BASE_URL}/api/mcp{path}",
-        headers={"Authorization": f"Bearer {TOKEN}"},
+        headers={"Authorization": f"Bearer {_token()}"},
         params={k: v for k, v in params.items() if v is not None},
         timeout=TIMEOUT,
     )
@@ -42,7 +81,7 @@ def _get(path: str, **params) -> dict | list:
     return r.json()
 
 
-@mcp.tool()
+@mcp.tool(annotations=LECTURE_SEULE)
 def patrimoine_total() -> dict:
     """Vue d'ensemble du patrimoine : total et répartition par poche.
 
@@ -54,7 +93,7 @@ def patrimoine_total() -> dict:
     return _get("/patrimoine")
 
 
-@mcp.tool()
+@mcp.tool(annotations=LECTURE_SEULE)
 def portefeuille() -> dict:
     """Positions du portefeuille titres : actions, ETF, obligations, liquidités.
 
@@ -68,7 +107,7 @@ def portefeuille() -> dict:
     return _get("/portefeuille")
 
 
-@mcp.tool()
+@mcp.tool(annotations=LECTURE_SEULE)
 def crypto() -> dict:
     """Positions crypto et liquidités disponibles sur les exchanges.
 
@@ -80,7 +119,7 @@ def crypto() -> dict:
     return _get("/crypto")
 
 
-@mcp.tool()
+@mcp.tool(annotations=LECTURE_SEULE)
 def coffres() -> dict:
     """Soldes des coffres-forts physiques.
 
@@ -90,7 +129,7 @@ def coffres() -> dict:
     return _get("/coffres")
 
 
-@mcp.tool()
+@mcp.tool(annotations=LECTURE_SEULE)
 def mouvements(coffre_id: int | None = None, page: int = 1, limit: int = 50) -> dict:
     """Mouvements d'espèces : entrées, sorties et transferts, avec le détail
     des billets. Plus récents d'abord, paginés.
@@ -104,7 +143,7 @@ def mouvements(coffre_id: int | None = None, page: int = 1, limit: int = 50) -> 
     return _get("/mouvements", coffre_id=coffre_id, page=page, limit=limit)
 
 
-@mcp.tool()
+@mcp.tool(annotations=LECTURE_SEULE)
 def inventaires(coffre_id: int | None = None, page: int = 1, limit: int = 50) -> dict:
     """Inventaires des coffres : comptages physiques avec le détail des coupures.
 
@@ -116,7 +155,7 @@ def inventaires(coffre_id: int | None = None, page: int = 1, limit: int = 50) ->
     return _get("/inventaires", coffre_id=coffre_id, page=page, limit=limit)
 
 
-@mcp.tool()
+@mcp.tool(annotations=LECTURE_SEULE)
 def transactions(
     position_id: int | None = None,
     ticker: str | None = None,
@@ -151,7 +190,7 @@ def transactions(
                 inclure_liquidites=inclure_liquidites, page=page, limit=limit)
 
 
-@mcp.tool()
+@mcp.tool(annotations=LECTURE_SEULE)
 def positions_cloturees() -> dict:
     """Positions archivées (titres et crypto) et leur bilan réalisé :
     investi, produit des ventes, plus-value réalisée, dates.
@@ -159,7 +198,7 @@ def positions_cloturees() -> dict:
     return _get("/positions-cloturees")
 
 
-@mcp.tool()
+@mcp.tool(annotations=LECTURE_SEULE)
 def actifs_physiques() -> list:
     """Actifs physiques non vendus : immobilier, véhicules, bijoux, métaux…
 
@@ -169,13 +208,13 @@ def actifs_physiques() -> list:
     return _get("/actifs")
 
 
-@mcp.tool()
+@mcp.tool(annotations=LECTURE_SEULE)
 def actifs_vendus() -> list:
     """Actifs physiques vendus : prix et date de vente, destination des fonds."""
     return _get("/actifs-vendus")
 
 
-@mcp.tool()
+@mcp.tool(annotations=LECTURE_SEULE)
 def journal(action: str | None = None, page: int = 1, limit: int = 100) -> dict:
     """Journal d'audit de l'application : connexions, créations, modifications…
 
@@ -187,7 +226,7 @@ def journal(action: str | None = None, page: int = 1, limit: int = 100) -> dict:
     return _get("/journal", action=action, page=page, limit=limit)
 
 
-@mcp.tool()
+@mcp.tool(annotations=LECTURE_SEULE)
 def reserves() -> dict:
     """Réserves de liquidation de la société.
 
@@ -197,7 +236,7 @@ def reserves() -> dict:
     return _get("/reserves")
 
 
-@mcp.tool()
+@mcp.tool(annotations=LECTURE_SEULE)
 def historique(periode: str = "month") -> list:
     """Évolution de la valeur du portefeuille dans le temps.
 
@@ -212,5 +251,28 @@ def historique(periode: str = "month") -> list:
     return _get("/historique", period=periode)
 
 
+class RequireBearer:
+    """Refuse toute requête HTTP sans jeton Patrimonium, avant même le protocole
+    MCP. La validité du jeton est ensuite vérifiée par l'API à chaque appel."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            headers = dict(scope["headers"])
+            if not _bearer(headers.get(b"authorization", b"").decode("latin-1")):
+                await send({"type": "http.response.start", "status": 401, "headers": [
+                    (b"content-type", b"application/json"), (b"www-authenticate", b"Bearer")]})
+                await send({"type": "http.response.body", "body": b'{"error":"unauthorized"}'})
+                return
+        await self.app(scope, receive, send)
+
+
 if __name__ == "__main__":
-    mcp.run()
+    if HTTP_MODE:
+        import uvicorn
+        uvicorn.run(RequireBearer(mcp.streamable_http_app()),
+                    host=mcp.settings.host, port=mcp.settings.port)
+    else:
+        mcp.run()

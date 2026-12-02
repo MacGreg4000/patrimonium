@@ -36,6 +36,22 @@ Il ne peut **que lire**, et c'est garanti par construction, pas par convention :
      -- /chemin/vers/mcp_server/.venv/bin/python /chemin/vers/mcp_server/patrimonium_mcp.py
    ```
 
+## Accès distant (Grok Bot, via Tailscale)
+
+Le service `mcp` de `docker-compose.yml` expose le même connecteur en HTTP. Il
+ne stocke **aucun jeton** : celui que présente le client est transmis à l'API,
+et une requête sans jeton est refusée d'emblée. Il n'écoute que sur la machine
+hôte ; `tailscale serve` le publie en HTTPS sur le tailnet, jamais sur Internet
+(ne pas utiliser `tailscale funnel`) :
+
+```bash
+sudo tailscale serve --bg --https=8443 http://127.0.0.1:8090
+```
+
+Côté client : URL `https://<nas>.<tailnet>.ts.net:8443/mcp`, en-tête
+`Authorization: Bearer ptm_ro_…`, avec un jeton propre à chaque client.
+Limiter l'appareil du client à ce seul port dans la politique d'accès Tailscale.
+
 ## Outils disponibles
 
 | Outil | Réponse |

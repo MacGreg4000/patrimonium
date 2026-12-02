@@ -49,6 +49,19 @@ services:
       timeout: 10s
       retries: 3
 
+  # Connecteur MCP distant (Grok Bot), lecture seule. Ne stocke aucun jeton et
+  # n'écoute que sur la machine : `tailscale serve` le publie sur le tailnet.
+  mcp:
+    build: ./mcp_server
+    ports:
+      - "127.0.0.1:${MCP_PORT:-8090}:8090"
+    depends_on:
+      - app
+    environment:
+      - MCP_TRANSPORT=http
+      - PATRIMONIUM_URL=http://app:8080
+    restart: unless-stopped
+
   backup:
     image: postgres:16-alpine
     restart: unless-stopped
