@@ -45,23 +45,12 @@ def require_admin_csrf(user: User = Depends(verify_csrf)) -> User:
     return user
 
 
-def require_read_token(
-    request: Request,
-    authorization: str = Header(default=""),
-    db: Session = Depends(get_db),
-) -> User:
-    """Valide un jeton d'API en lecture seule (en-tête `Authorization: Bearer …`).
+def _api_token_user(authorization: str, db: Session) -> User:
+    """Valide un jeton d'API (en-tête `Authorization: Bearer …`) et renvoie son utilisateur.
 
-    Trois garde-fous cumulés :
-      - la méthode HTTP doit être GET : un jeton de lecture ne peut structurellement
-        pas muter quoi que ce soit, même si une route mutante l'utilisait par erreur ;
-      - la portée enregistrée doit valoir "read" ;
-      - le jeton doit être actif et son empreinte correspondre.
+    Le jeton doit être actif, de portée "read", et son empreinte correspondre.
+    Ne vérifie PAS la méthode HTTP : c'est le rôle des deux dépendances ci-dessous.
     """
-    if request.method != "GET":
-        raise HTTPException(status_code=status.HTTP_405_METHOD_NOT_ALLOWED,
-                            detail="Jeton en lecture seule : seules les requêtes GET sont permises")
-
     scheme, _, raw = authorization.partition(" ")
     if scheme.lower() != "bearer" or not raw.strip():
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED,
@@ -83,6 +72,42 @@ def require_read_token(
 
     token.last_used_at = datetime.now(timezone.utc)
     db.commit()
+    return user
+
+
+def require_read_token(
+    request: Request,
+    authorization: str = Header(default=""),
+    db: Session = Depends(get_db),
+) -> User:
+    """Jeton d'API pour les routes de LECTURE du connecteur MCP.
+
+    La méthode HTTP doit être GET : même si une route mutante utilisait cette
+    dépendance par erreur, elle resterait inaccessible au jeton.
+    """
+    if request.method != "GET":
+        raise HTTPException(status_code=status.HTTP_405_METHOD_NOT_ALLOWED,
+                            detail="Jeton en lecture seule : seules les requêtes GET sont permises")
+    return _api_token_user(authorization, db)
+
+
+def require_coffre_token(
+    request: Request,
+    authorization: str = Header(default=""),
+    db: Session = Depends(get_db),
+) -> User:
+    """Jeton d'API pour l'UNIQUE route d'écriture du connecteur : les entrées et
+    sorties de billets dans un coffre (POST /api/mcp/coffres/mouvement).
+
+    Réservé aux comptes administrateurs, comme la saisie dans l'application.
+    """
+    if request.method != "POST":
+        raise HTTPException(status_code=status.HTTP_405_METHOD_NOT_ALLOWED,
+                            detail="Méthode non permise")
+    user = _api_token_user(authorization, db)
+    if user.role != "ADMIN":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="Accès administrateur requis")
     return user
 
 

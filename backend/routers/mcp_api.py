@@ -1,24 +1,29 @@
-"""Surface de lecture exposée au connecteur MCP.
+"""Surface exposée au connecteur MCP.
 
 Routeur volontairement séparé des routes de l'application : ce qui est
 accessible au connecteur est donc explicite et auditable d'un coup d'œil,
 plutôt que dispersé dans les routeurs existants.
 
 Garanties :
-  - uniquement des routes GET, protégées par `require_read_token` qui refuse
-    toute méthode mutante et n'accepte qu'un jeton de portée "read" ;
+  - des routes GET protégées par `require_read_token`, qui refuse toute méthode
+    mutante ;
+  - UNE seule route d'écriture, `POST /coffres/mouvement` (entrée ou sortie de
+    billets dans un coffre), protégée par `require_coffre_token` : elle renvoie
+    d'abord un récapitulatif et n'enregistre qu'avec le code de confirmation de
+    ce récapitulatif ; une sortie supérieure au contenu du coffre est refusée ;
+  - rien d'autre ne peut être créé, modifié ou supprimé par le connecteur ;
   - le coffre à mots de passe, les fichiers chiffrés et les combinaisons de
-    coffres ne sont exposés par AUCUNE route de ce fichier ;
-  - aucune écriture en base, hormis l'horodatage d'usage du jeton.
+    coffres ne sont exposés par AUCUNE route de ce fichier.
 """
 from datetime import date
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from database import get_db
-from dependencies import require_read_token
+from dependencies import log_audit, require_coffre_token, require_read_token
 from exchanges import CASH_TICKERS
 from models import User
 
@@ -252,3 +257,138 @@ def mcp_history(period: str = "month",
     """Historique de la valeur du portefeuille (day, week, month, ytd, year, max)."""
     from routers.portfolio import get_history
     return get_history(period=period, db=db, user=user)
+
+
+# ── Écriture limitée : entrées et sorties de billets dans un coffre ─────────
+
+class CoffreMouvement(BaseModel):
+    coffre: str                       # nom (ou partie du nom) ou identifiant du coffre
+    sens: str                         # "entree" | "sortie"
+    billets: dict[str, int]           # coupure → nombre de billets, ex. {"50": 5}
+    note: Optional[str] = None
+    confirmation: Optional[str] = None  # code renvoyé par le récapitulatif
+
+
+def _resolve_coffre(ref: str, db: Session):
+    """Retrouve un coffre actif par identifiant, nom exact ou partie unique du nom."""
+    from models import Coffre
+    coffres = db.query(Coffre).filter(Coffre.is_active == True).all()  # noqa: E712
+    ref = (ref or "").strip()
+    if ref.isdigit():
+        match = [c for c in coffres if c.id == int(ref)]
+    else:
+        low = ref.lower()
+        match = [c for c in coffres if c.name.lower() == low] \
+            or [c for c in coffres if low and low in c.name.lower()]
+    if len(match) != 1:
+        noms = ", ".join(f"« {c.name} »" for c in coffres) or "aucun"
+        raise HTTPException(
+            status_code=404 if not match else 409,
+            detail=("Coffre introuvable" if not match else "Plusieurs coffres correspondent")
+                   + f" pour « {ref} ». Coffres disponibles : {noms}.")
+    return match[0]
+
+
+def _confirmation_code(coffre_id: int, sens: str, billets: dict[int, int],
+                       note: Optional[str], solde: float) -> str:
+    """Code court lié au contenu exact du récapitulatif et au solde du moment :
+    il change si la demande ou le coffre change entre le récapitulatif et l'accord."""
+    import hashlib
+    import hmac
+    from auth import SECRET_KEY
+    payload = f"{coffre_id}|{sens}|{sorted(billets.items())}|{note or ''}|{solde:.2f}"
+    return hmac.new(SECRET_KEY.encode(), payload.encode(), hashlib.sha256).hexdigest()[:6].upper()
+
+
+@router.post("/coffres/mouvement")
+def mcp_coffre_mouvement(data: CoffreMouvement, request: Request,
+                         db: Session = Depends(get_db),
+                         user: User = Depends(require_coffre_token)):
+    """Entrée ou sortie de billets dans un coffre, en deux temps.
+
+    1. Sans `confirmation` : rien n'est enregistré ; renvoie le récapitulatif
+       (coffre, montant, détail, solde après) et un `code_confirmation`.
+    2. Avec ce code, une fois l'accord de l'utilisateur obtenu : le mouvement
+       est enregistré exactement comme dans l'application.
+    """
+    from models import Movement, MovementDetail
+    from routers.coffres import DENOMINATIONS, compute_balance, get_breakdown
+
+    sens = (data.sens or "").strip().lower().replace("é", "e")
+    if sens not in ("entree", "sortie"):
+        raise HTTPException(status_code=400, detail="« sens » doit valoir « entree » ou « sortie »")
+
+    billets: dict[int, int] = {}
+    for k, q in (data.billets or {}).items():
+        try:
+            coupure = int(float(str(k).replace("€", "").strip()))
+        except ValueError:
+            raise HTTPException(status_code=400, detail=f"Coupure invalide : « {k} »")
+        if coupure not in DENOMINATIONS:
+            raise HTTPException(status_code=400, detail=f"Coupure inconnue : {coupure} €. "
+                                f"Coupures acceptées : {', '.join(map(str, DENOMINATIONS))} €.")
+        if not isinstance(q, int) or q <= 0 or q > 10000:
+            raise HTTPException(status_code=400, detail=f"Nombre de billets de {coupure} € invalide : {q}")
+        billets[coupure] = billets.get(coupure, 0) + q
+    if not billets:
+        raise HTTPException(status_code=400, detail="Indique au moins une coupure et un nombre de billets")
+
+    coffre = _resolve_coffre(data.coffre, db)
+    montant = float(sum(c * q for c, q in billets.items()))
+    solde = compute_balance(coffre.id, db)
+    note = (data.note or "").strip() or None
+
+    # Une sortie ne peut pas dépasser le contenu du coffre
+    if sens == "sortie":
+        if montant > solde + 1e-9:
+            raise HTTPException(status_code=409, detail=(
+                f"Sortie refusée : {montant:.2f} € demandés, mais le coffre « {coffre.name} » "
+                f"ne contient que {solde:.2f} €."))
+        bd = get_breakdown(coffre.id, db=db, user=user)
+        if bd["has_data"]:
+            dispo = {b["denomination"]: b["quantity"] for b in bd["breakdown"]}
+            manque = [f"{q} × {c} € demandés, {dispo.get(c, 0)} disponible(s)"
+                      for c, q in sorted(billets.items(), reverse=True) if q > dispo.get(c, 0)]
+            if manque:
+                raise HTTPException(status_code=409, detail=(
+                    f"Sortie refusée : pas assez de billets dans « {coffre.name} » ("
+                    + " ; ".join(manque) + ")."))
+
+    solde_apres = solde + montant if sens == "entree" else solde - montant
+    detail_txt = ", ".join(f"{q} × {c} €" for c, q in sorted(billets.items(), reverse=True))
+    code = _confirmation_code(coffre.id, sens, billets, note, solde)
+    recap = {
+        "coffre": coffre.name,
+        "sens": "entrée" if sens == "entree" else "sortie",
+        "montant_eur": montant,
+        "detail": detail_txt,
+        "note": note,
+        "solde_avant_eur": solde,
+        "solde_apres_eur": solde_apres,
+    }
+
+    if (data.confirmation or "").strip().upper() != code:
+        return {
+            "statut": "a_confirmer",
+            "recapitulatif": recap,
+            "code_confirmation": code,
+            "message": (f"{recap['sens'].capitalize()} de {montant:.2f} € ({detail_txt}) "
+                        f"{'dans' if sens == 'entree' else 'du'} coffre « {coffre.name} ». "
+                        f"Solde après : {solde_apres:.2f} €. Rien n'est enregistré : demande "
+                        "l'accord de l'utilisateur, puis rappelle avec ce code de confirmation."),
+            **({"avertissement": "Le code fourni ne correspond pas : la demande ou le solde a changé."}
+               if data.confirmation else {}),
+        }
+
+    mv = Movement(coffre_id=coffre.id, user_id=user.id,
+                  type="ENTRY" if sens == "entree" else "EXIT",
+                  amount=montant, description=note)
+    db.add(mv)
+    db.flush()
+    for c, q in billets.items():
+        db.add(MovementDetail(movement_id=mv.id, denomination=float(c), quantity=q))
+    db.commit()
+    log_audit(db, user.id, "MOVEMENT_CREATED",
+              f"{mv.type} {montant}€ — coffre '{coffre.name}' (via connecteur MCP)", request)
+    return {"statut": "enregistre", "mouvement_id": mv.id, "recapitulatif": recap,
+            "message": f"Enregistré. Nouveau solde du coffre « {coffre.name} » : {solde_apres:.2f} €."}

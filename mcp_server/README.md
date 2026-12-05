@@ -1,15 +1,23 @@
-# Connecteur MCP Patrimonium — lecture seule
+# Connecteur MCP Patrimonium
 
-Permet d'interroger son patrimoine depuis Claude, sans ouvrir l'application.
+Permet d'interroger son patrimoine depuis Claude ou Grok Bot, sans ouvrir
+l'application, et d'enregistrer des entrées et sorties de billets dans les coffres.
 
 ## Ce que le connecteur peut et ne peut pas faire
 
-Il ne peut **que lire**, et c'est garanti par construction, pas par convention :
+Il lit tout le patrimoine, et ne peut écrire **qu'une seule chose** : une entrée
+ou une sortie de billets dans un coffre. C'est garanti par construction :
 
-- le jeton a une portée `read` et la dépendance qui le valide **refuse toute
-  requête autre que GET** — même si une route mutante l'utilisait par erreur ;
-- les outils exposés tapent uniquement sur `/api/mcp/*`, un routeur séparé qui
-  ne contient aucune écriture ;
+- les routes de lecture refusent **toute requête autre que GET** ;
+- l'unique route d'écriture, `POST /api/mcp/coffres/mouvement`, est réservée aux
+  comptes administrateurs. Elle renvoie d'abord un **récapitulatif** sans rien
+  enregistrer, puis n'enregistre qu'avec le **code de confirmation** de ce
+  récapitulatif (le code change si la demande ou le solde change entre-temps).
+  Une sortie supérieure au contenu du coffre (montant ou nombre de billets
+  d'une coupure) est **refusée**. Chaque mouvement apparaît au journal d'audit
+  avec la mention « via connecteur MCP » ;
+- le connecteur ne peut rien supprimer ni modifier d'autre (titres, crypto,
+  actifs, réserves, inventaires, transferts) : il faut passer par l'application ;
 - le **coffre à mots de passe**, les fichiers chiffrés et les **combinaisons de
   coffres** ne sont exposés par aucun outil.
 
@@ -69,6 +77,7 @@ Limiter l'appareil du client à ce seul port dans la politique d'accès Tailscal
 | `reserves` | Réserves de liquidation |
 | `historique` | Évolution de la valeur du portefeuille |
 | `journal` | Journal d'audit (hors événements du coffre à mots de passe et des combinaisons) |
+| `mouvement_coffre` | **Écriture** : entrée ou sortie de billets dans un coffre, en deux temps (récapitulatif, puis confirmation) |
 
 Restent volontairement hors de portée : le coffre à mots de passe, les
 combinaisons de coffres, les clés API des exchanges, les jetons et secrets 2FA,

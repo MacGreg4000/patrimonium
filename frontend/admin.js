@@ -86,11 +86,13 @@ function renderAdminPage() {
       <div class="card" style="margin-bottom:16px">
         <div class="db-card-title">Jetons de lecture</div>
         <div class="cr-note ad-note-ok">
-          <b>Lecture seule garantie.</b>
-          Un jeton permet d'interroger ton patrimoine depuis Claude, sans ouvrir
-          l'application. Il ne peut rien modifier : toute requête autre qu'une lecture
-          est refusée côté serveur. Le coffre à mots de passe et les combinaisons de
-          coffres ne sont accessibles par aucun outil du connecteur.
+          <b>Lecture, plus les billets des coffres.</b>
+          Un jeton permet d'interroger ton patrimoine depuis Claude ou Grok Bot, sans
+          ouvrir l'application. La seule écriture possible est une entrée ou une sortie
+          de billets dans un coffre : le bot affiche d'abord un récapitulatif et
+          n'enregistre qu'après ton accord ; une sortie supérieure au contenu du coffre
+          est refusée. Rien d'autre ne peut être modifié ni supprimé. Le coffre à mots
+          de passe et les combinaisons de coffres ne sont accessibles par aucun outil.
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
           <input type="text" class="form-input" id="mcpTokenLabel" style="flex:1;min-width:200px"
@@ -147,7 +149,7 @@ function renderApiTokens() {
       <div style="min-width:0">
         <div style="font-weight:600;display:flex;align-items:center;gap:8px">
           ${escHtml(t.label)}
-          <span class="db-chip is-gain">lecture seule</span>
+          <span class="db-chip is-gain">lecture + billets</span>
         </div>
         <div style="font-size:12px;color:var(--text-muted);margin-top:3px">
           Créé le ${fmtDate(t.created_at)} ·

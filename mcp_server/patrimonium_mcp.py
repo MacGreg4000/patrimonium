@@ -1,9 +1,11 @@
-"""Serveur MCP Patrimonium — LECTURE SEULE.
+"""Serveur MCP Patrimonium — lecture, plus les mouvements de billets en coffre.
 
 Expose le patrimoine (portefeuille, crypto, coffres, actifs, réserves) à un
-client MCP comme Claude ou Grok Bot. Le serveur ne fait que des GET sur l'API
-Patrimonium, authentifiés par un jeton de portée "read" : il ne peut rien
-modifier, et le coffre à mots de passe n'est atteignable par aucun de ses outils.
+client MCP comme Claude ou Grok Bot. Tous les outils sont en lecture (GET),
+sauf `mouvement_coffre`, qui enregistre une entrée ou une sortie de billets
+dans un coffre après un récapitulatif et l'accord de l'utilisateur. Rien
+d'autre ne peut être modifié, et le coffre à mots de passe n'est atteignable
+par aucun outil.
 
 Deux modes (variable MCP_TRANSPORT) :
   - "stdio" (défaut) : lancé en local par le client, jeton dans PATRIMONIUM_TOKEN ;
@@ -77,6 +79,28 @@ def _get(path: str, **params) -> dict | list:
     )
     if r.status_code == 401:
         raise RuntimeError("Jeton refusé — il a peut-être été révoqué depuis la page Admin.")
+    r.raise_for_status()
+    return r.json()
+
+
+# Seul outil qui écrit : ajoute des billets ou en retire, jamais de suppression
+ECRITURE_COFFRE = ToolAnnotations(readOnlyHint=False, destructiveHint=False,
+                                  idempotentHint=False, openWorldHint=False)
+
+
+def _post(path: str, body: dict) -> dict:
+    """Appelle l'unique route d'écriture du connecteur."""
+    r = httpx.post(
+        f"{BASE_URL}/api/mcp{path}",
+        headers={"Authorization": f"Bearer {_token()}"},
+        json=body,
+        timeout=TIMEOUT,
+    )
+    if r.status_code == 401:
+        raise RuntimeError("Jeton refusé — il a peut-être été révoqué depuis la page Admin.")
+    if r.status_code in (400, 403, 404, 409):
+        # Refus explicite de l'application (sortie trop élevée, coffre inconnu…)
+        raise RuntimeError(r.json().get("detail", r.text))
     r.raise_for_status()
     return r.json()
 
@@ -249,6 +273,47 @@ def historique(periode: str = "month") -> list:
     if periode not in {"day", "week", "month", "ytd", "year", "max"}:
         raise ValueError("periode doit valoir day, week, month, ytd, year ou max")
     return _get("/historique", period=periode)
+
+
+@mcp.tool(annotations=ECRITURE_COFFRE)
+def mouvement_coffre(coffre: str, sens: str, billets: dict[str, int],
+                     note: str | None = None, confirmation: str | None = None) -> dict:
+    """Ajoute des billets dans un coffre ou en retire (entrée / sortie d'espèces).
+
+    Exemples : « retire 5 billets de 50 du coffre principal » →
+    coffre="principal", sens="sortie", billets={"50": 5} ;
+    « ajoute 2 billets de 100 et 3 de 20 au coffre Dressing » →
+    coffre="Dressing", sens="entree", billets={"100": 2, "20": 3}.
+
+    TOUJOURS EN DEUX TEMPS :
+      1. Appeler SANS `confirmation`. Rien n'est enregistré : la réponse
+         contient un récapitulatif (coffre, montant, détail, solde après) et un
+         `code_confirmation`. Montrer ce récapitulatif à l'utilisateur et lui
+         demander son accord explicite.
+      2. Seulement après son « oui », rappeler avec EXACTEMENT les mêmes
+         paramètres et `confirmation` = le code reçu. Le mouvement est alors
+         enregistré et la réponse donne le nouveau solde.
+    Ne jamais enchaîner les deux appels sans l'accord de l'utilisateur.
+
+    Une sortie supérieure au contenu du coffre (montant ou nombre de billets
+    d'une coupure) est refusée avec une explication : la transmettre telle
+    quelle à l'utilisateur. Pour annuler un mouvement, il faut passer par
+    l'application.
+
+    Args:
+        coffre: nom du coffre, ou une partie de son nom (« principal »), ou son id.
+            L'outil `coffres` donne la liste.
+        sens: "entree" (ajout de billets) ou "sortie" (retrait).
+        billets: coupure en euros → nombre de billets, par ex. {"50": 5}.
+            Coupures possibles : 5, 10, 20, 50, 100, 200, 500.
+        note: commentaire facultatif enregistré avec le mouvement.
+        confirmation: code reçu lors du premier appel, uniquement après
+            l'accord de l'utilisateur.
+    """
+    return _post("/coffres/mouvement", {
+        "coffre": coffre, "sens": sens, "billets": billets,
+        "note": note, "confirmation": confirmation,
+    })
 
 
 class RequireBearer:

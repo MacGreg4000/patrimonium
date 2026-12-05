@@ -311,3 +311,114 @@ def test_overview_top_movers_exclude_crypto_and_allocation_is_a_percentage(auth_
     assert etf_row["allocation_pct"] == pytest.approx(100.0)   # seule position titres
     # 10 parts × (120 − 110) : la crypto n'entre pas dans la variation des titres
     assert titres["day_change_eur"] == pytest.approx(100.0)
+
+
+# ── Écriture limitée : billets des coffres ────────────────
+
+def _mv(client, raw, **body):
+    body = {"coffre": "Test", "sens": "entree", "billets": {"50": 5}, **body}
+    return client.post("/api/mcp/coffres/mouvement", headers=_bearer(raw), json=body)
+
+
+def _token_only(client):
+    raw = _create_token(client)
+    client.cookies.clear()
+    client.headers.pop("X-CSRF-Token", None)
+    return raw
+
+
+def test_coffre_movement_first_returns_a_recap_without_writing(auth_admin, coffre, db):
+    from models import Movement
+    client, _ = auth_admin
+    raw = _token_only(client)
+    r = _mv(client, raw)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["statut"] == "a_confirmer"
+    assert body["recapitulatif"]["coffre"] == "Coffre Test"
+    assert body["recapitulatif"]["montant_eur"] == 250
+    assert body["recapitulatif"]["solde_apres_eur"] == 250
+    assert len(body["code_confirmation"]) == 6
+    assert db.query(Movement).count() == 0          # rien n'est enregistré
+
+
+def test_coffre_movement_is_recorded_with_the_confirmation_code(auth_admin, coffre, db):
+    from models import Movement
+    client, _ = auth_admin
+    raw = _token_only(client)
+    code = _mv(client, raw, note="Retrait distributeur").json()["code_confirmation"]
+    r = _mv(client, raw, note="Retrait distributeur", confirmation=code)
+    assert r.status_code == 200, r.text
+    assert r.json()["statut"] == "enregistre"
+    mv = db.query(Movement).one()
+    assert (mv.type, mv.amount, mv.coffre_id, mv.description) == ("ENTRY", 250, coffre.id, "Retrait distributeur")
+    assert [(d.denomination, d.quantity) for d in mv.details] == [(50, 5)]
+    assert db.query(AuditLog).filter(AuditLog.action == "MOVEMENT_CREATED",
+                                     AuditLog.description.contains("via connecteur MCP")).count() == 1
+
+
+def test_coffre_movement_code_is_tied_to_the_request(auth_admin, coffre, db):
+    """Un code obtenu pour 5 billets ne permet pas d'en enregistrer 6."""
+    from models import Movement
+    client, _ = auth_admin
+    raw = _token_only(client)
+    code = _mv(client, raw).json()["code_confirmation"]
+    r = _mv(client, raw, billets={"50": 6}, confirmation=code)
+    assert r.json()["statut"] == "a_confirmer"
+    assert db.query(Movement).count() == 0
+
+
+def test_coffre_withdrawal_above_balance_is_refused(auth_admin, coffre, db):
+    from models import Movement
+    client, _ = auth_admin
+    raw = _token_only(client)
+    code = _mv(client, raw, billets={"20": 10}).json()["code_confirmation"]
+    _mv(client, raw, billets={"20": 10}, confirmation=code)           # 200 € en coffre
+    r = _mv(client, raw, sens="sortie", billets={"50": 5})            # 250 € demandés
+    assert r.status_code == 409
+    assert "200.00 €" in r.json()["detail"]
+    assert db.query(Movement).count() == 1
+
+
+def test_coffre_withdrawal_above_banknote_count_is_refused(auth_admin, coffre, db):
+    """Après un inventaire, on ne peut pas retirer plus de billets d'une coupure qu'il n'y en a."""
+    from models import Inventory, InventoryDetail
+    from datetime import datetime, timezone
+    inv = Inventory(coffre_id=coffre.id, user_id=1, total_amount=500,
+                    date=datetime.now(timezone.utc))
+    db.add(inv); db.flush()
+    db.add(InventoryDetail(inventory_id=inv.id, denomination=100, quantity=5))
+    db.commit()
+    client, _ = auth_admin
+    raw = _token_only(client)
+    r = _mv(client, raw, sens="sortie", billets={"50": 2})            # 100 € ≤ solde, mais 0 billet de 50
+    assert r.status_code == 409
+    assert "2 × 50 € demandés, 0 disponible" in r.json()["detail"]
+    ok = _mv(client, raw, sens="sortie", billets={"100": 2})
+    assert ok.status_code == 200 and ok.json()["recapitulatif"]["solde_apres_eur"] == 300
+
+
+def test_coffre_movement_rejects_unknown_coffre_and_denomination(auth_admin, coffre):
+    client, _ = auth_admin
+    raw = _token_only(client)
+    r = _mv(client, raw, coffre="Grenier")
+    assert r.status_code == 404 and "Coffre Test" in r.json()["detail"]
+    assert _mv(client, raw, billets={"30": 1}).status_code == 400
+    assert _mv(client, raw, billets={"50": 0}).status_code == 400
+    assert _mv(client, raw, sens="transfert").status_code == 400
+
+
+def test_coffre_movement_requires_an_admin_token(auth_admin, coffre, db, admin_user):
+    client, _ = auth_admin
+    raw = _token_only(client)
+    admin_user.role = "USER"
+    db.commit()
+    assert _mv(client, raw).status_code == 403
+
+
+def test_coffre_movement_requires_a_token(auth_admin, coffre):
+    client, _ = auth_admin
+    client.cookies.clear()
+    r = client.post("/api/mcp/coffres/mouvement",
+                    json={"coffre": "Test", "sens": "entree", "billets": {"50": 1}})
+    assert r.status_code == 401
